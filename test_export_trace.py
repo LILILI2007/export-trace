@@ -42,6 +42,43 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return json.loads(proc.stdout)["findings"] if code != 2 else proc.stdout
 
+    def test_commit_id_in_tag_archive(self):
+        path = ".git_archival.txt"
+        (self.root / path).write_bytes(b"node: $Format:%H$\n")
+        self.commit(path + " export-subst\n")
+        self.git("tag", "-a", "release", "-m", "version")
+        self.commit("")
+        self.assertEqual(self.cli("--require-commit-id", path)[0]["rule"], "unexpanded-id")
+        self.assertEqual(self.cli("--rev", "release", "--require-commit-id", path, code=0), [])
+        self.assertEqual(self.cli("--rev", "release^{tree}", "--require-commit-id", path)[0]["rule"],
+                         "no-commit")
+
+    def test_literal_archival_paths(self):
+        for name in ("[a]", "a", "-version", self.file):
+            (self.root / name).write_bytes(b"$Format:%H$" if name != "a" else b"wrong")
+        self.commit("* export-subst\n")
+        args = ["--require-commit-id", "[a]", "--require-commit-id=-version",
+                "--require-commit-id", self.file]
+        self.assertEqual(self.cli(*args, code=0), [])
+        self.assertEqual(self.cli(*args, "--require-commit-id", "a"),
+                         [dict(path="a", rule="missing-id", blocked_by=None)])
+
+    def test_id_blocked_or_absent(self):
+        self.commit("assets/ export-ignore\n")
+        rows = self.cli("--require-commit-id", self.file, "--require-commit-id", "lost")
+        self.assertEqual([r["rule"] for r in rows], ["absent", "excluded"])
+        self.assertEqual(rows[1]["blocked_by"], "assets/")
+
+    def test_id_symlink(self):
+        self.commit("")
+        self.links({"version": self.file})
+        self.assertEqual(self.cli("--require-commit-id", "version")[0]["rule"], "nonregular")
+
+    def test_id_must_be_delimited(self):
+        (self.root / "version").write_bytes(b"0$Format:%H$\n")
+        self.commit("version export-subst\n")
+        self.assertEqual(self.cli("--require-commit-id", "version")[0]["rule"], "missing-id")
+
     def links(self, mapping):
         for name, target in mapping.items():
             oid = subprocess.check_output(

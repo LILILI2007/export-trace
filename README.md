@@ -106,6 +106,37 @@ a prefix. It cannot predict extraction order, platform restrictions,
 ZIP conversions, or extra files added by a build. Use trusted trees
 with ordinary link sizes. Memory use includes the exported link contents.
 
+## Verify version metadata in a source archive
+
+To include the full Git commit ID, put `node: $Format:%H$` in
+`.git_archival.txt` and add `.git_archival.txt export-subst` to
+`.gitattributes`. Commit both files. Check the release commit or tag:
+
+```sh
+python export_trace.py -C . --rev HEAD --require-commit-id .git_archival.txt --json
+```
+
+Repeat `--require-commit-id FILE` for each small metadata file. This
+implies `--require`. The check peels tags and runs local Git archive
+once for the selected literal paths. It reads regular tar members in
+memory without writing them to disk. Use trusted repositories because
+Git can run configured filters. Size memory for the selected archive
+and its contents. For a name starting with a dash, use
+`--require-commit-id=-version`.
+
+* `no-commit` means the revision identifies only a tree. Git needs a
+  commit to expand the format marker.
+* `unexpanded-id` means a literal `$Format:%H$` remains in the output.
+  Check the committed export-subst rule.
+* `missing-id` means the full lowercase commit ID was not found as a
+  token delimited by non-hex characters or file boundaries.
+* `nonregular` and `archive-absent` flag an unexpected member type or
+  an expected member missing from the actual tar stream.
+
+This checks presence anywhere in the file. It does not parse your
+version format, verify tag descriptions or test a hosting provider's
+download. Test the distributed artifact separately.
+
 ## CI and scope
 
 Exit 0 means no findings. Exit 1 means at least one finding. Exit 2

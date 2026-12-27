@@ -3,8 +3,10 @@ import argparse
 from collections import deque
 from io import BytesIO
 import json
+import re
 import subprocess
 import sys
+import tarfile
 
 
 def git(repo, *args, data=b""):
@@ -150,11 +152,53 @@ def forbidden_paths(names):
     return exact, tuple(sorted(prefixes))
 
 
-def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False):
+def check_commit_ids(repo, revision, paths, files):
+    """Inspect a literal-path archive without extracting files to disk."""
+    paths = sorted(p for p in paths if p in files and not files[p])
+    if not paths:
+        return []
+    if git(repo, "cat-file", "-t", revision).strip() != b"commit":
+        return [dict(path=display(p), rule="no-commit", blocked_by=None) for p in paths]
+    pattern = re.compile(rb"(?<![0-9a-fA-F])" + revision.encode("ascii") + rb"(?![0-9a-fA-F])")
+    data = git(repo, "--literal-pathspecs", "archive", "--format=tar", revision,
+               "--", *map(display, paths))
+    states = dict.fromkeys(paths, "archive-absent")
+    try:
+        with tarfile.open(fileobj=BytesIO(data), mode="r:", encoding="utf8",
+                          errors="surrogateescape") as archive:
+            for entry in archive:
+                path = entry.name.encode("utf8", "surrogateescape")
+                if path not in states:
+                    continue
+                if not entry.isfile():
+                    states[path] = "nonregular"
+                    continue
+                with archive.extractfile(entry) as stream:
+                    content = stream.read()
+                if b"$Format:%H$" in content:
+                    states[path] = "unexpanded-id"
+                elif not pattern.search(content):
+                    states[path] = "missing-id"
+                else:
+                    states[path] = None
+    except tarfile.TarError as exc:
+        raise ValueError("Cannot inspect Git archive") from exc
+    return [dict(path=display(p), rule=rule, blocked_by=None)
+            for p, rule in states.items() if rule]
+
+
+def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False,
+         require_commit_id=()):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
-    wanted = {name.encode("utf8", "surrogateescape") for name in required}
+    ids = {name.encode("utf8", "surrogateescape") for name in require_commit_id}
+    wanted = {name.encode("utf8", "surrogateescape") for name in required} | ids
+    if ids:
+        if not revision:
+            raise ValueError("Expected a non-empty Git revision")
+        revision = git(repo, "rev-parse", "--verify", "--end-of-options",
+                       revision + "^{}").strip().decode("ascii")
     links = {} if check_links else None
     tree, files, exceptions, directories = snapshot(repo, revision, links)
     findings = []
@@ -169,6 +213,8 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
             findings.append(dict(path=display(path), rule="excluded", blocked_by=display(blocker)))
         if not blocker and (path in exact or path.startswith(prefixes)):
             findings.append(dict(path=display(path), rule="forbidden", blocked_by=None))
+    if ids:
+        findings.extend(check_commit_ids(repo, revision, ids, files))
     if check_links:
         targets = read_links(repo, links, files)
         for path in targets:
@@ -193,6 +239,8 @@ def main():
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--require", action="append", default=[], metavar="FILE",
                         help="require this exact tracked file in the export (repeatable)")
+    parser.add_argument("--require-commit-id", action="append", default=[], metavar="FILE",
+                        help="verify the full commit ID in this archived file (repeatable)")
     parser.add_argument("--forbid", action="append", default=[], metavar="PATH",
                         help="flag exported files at or below this literal path (repeatable)")
     parser.add_argument("--compare", metavar="BASE",
@@ -203,7 +251,8 @@ def main():
     args = parser.parse_args()
     try:
         result = scan(args.C, args.rev, args.require, compare=args.compare,
-                      forbid=args.forbid, check_links=args.check_links)
+                      forbid=args.forbid, check_links=args.check_links,
+                      require_commit_id=args.require_commit_id)
     except (OSError, ValueError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
