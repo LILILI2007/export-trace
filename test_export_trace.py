@@ -42,6 +42,61 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return json.loads(proc.stdout)["findings"] if code != 2 else proc.stdout
 
+    def links(self, mapping):
+        for name, target in mapping.items():
+            oid = subprocess.check_output(
+                ["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
+                input=target.encode()).decode().strip()
+            self.git("update-index", "--add", "--cacheinfo", "120000", oid, name)
+        self.git("commit", "-qm", "links")
+
+    def test_link_excluded(self):
+        self.commit("assets/pub/ export-ignore\n")
+        self.links({"manual": self.file, "assets/pub/ignored": "missing"})
+        with tarfile.open(fileobj=io.BytesIO(self.git("archive", "HEAD"))) as tar:
+            self.assertEqual(tar.getmember("manual").linkname, self.file)
+            self.assertNotIn(self.file, tar.getnames())
+        self.assertEqual(self.cli("--require", "manual", code=0), [])
+        self.assertEqual(self.cli("--check-links"), [
+            dict(path="manual", rule="link-excluded", blocked_by="assets/pub/")])
+
+    def test_link_resolution(self):
+        self.commit("assets/private export-ignore\n")
+        self.links({"alias": "assets/pub", "ok": "alias/a b.txt",
+                    "via": "alias/../private", "assets/up": "../alias/",
+                    "root": ".", "nested": "assets/up/../../assets/pub"})
+        self.assertEqual(self.cli("--check-links"), [
+            dict(path="via", rule="link-excluded", blocked_by="assets/private")])
+
+    def test_gitlink_directory(self):
+        self.commit("hidden/ export-ignore\n")
+        oid = self.git("rev-parse", "HEAD").decode().strip()
+        for name in ("vendor", "hidden"):
+            self.git("update-index", "--add", "--cacheinfo", "160000", oid, name)
+        self.links({"directory": "vendor", "inside": "vendor/file", "skip": "hidden"})
+        with tarfile.open(fileobj=io.BytesIO(self.git("archive", "HEAD"))) as tar:
+            self.assertTrue(tar.getmember("vendor").isdir())
+            self.assertNotIn("hidden", tar.getnames())
+        self.assertEqual(self.cli("--check-links"), [
+            dict(path="inside", rule="link-missing", blocked_by=None),
+            dict(path="skip", rule="link-excluded", blocked_by="hidden/")])
+
+    def test_bad_links(self):
+        self.commit("")
+        self.links({"loop": "loop/x", "absolute": "/tmp", "out": "../a",
+                    "gone": "none/../assets", "filedir": "assets/private/"})
+        self.assertEqual({r["path"]: r["rule"] for r in self.cli("--check-links")},
+                         {"loop": "link-depth", "absolute": "link-external",
+                          "out": "link-external", "gone": "link-missing",
+                          "filedir": "link-not-directory"})
+
+    def test_link_revision(self):
+        self.commit("assets/pub/* export-ignore\n")
+        self.links({"empty": "assets/pub/", "same": "./assets//pub/../private"})
+        self.assertEqual(self.cli("--check-links", code=0), [])
+        self.links({"later": "missing"})
+        self.assertEqual(self.cli("--rev", "HEAD~", "--check-links", code=0), [])
+
     def test_blocked(self):
         self.commit("assets/ export-ignore\nassets/pub/** -export-ignore\n")
         self.assertNotIn(self.file, self.names())

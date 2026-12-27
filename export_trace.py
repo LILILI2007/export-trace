@@ -1,5 +1,7 @@
 """Trace export-ignore exceptions and review changes to Git archive membership."""
 import argparse
+from collections import deque
+from io import BytesIO
 import json
 import subprocess
 import sys
@@ -36,7 +38,7 @@ def display(path):
     return path.decode("utf8", "surrogateescape") if path else None
 
 
-def snapshot(repo, revision):
+def snapshot(repo, revision, links=None):
     """Map each tracked blob to its first blocker, or None when exported."""
     if not revision:
         raise ValueError("Expected a non-empty Git revision")
@@ -44,11 +46,17 @@ def snapshot(repo, revision):
                revision + "^{tree}").strip().decode("ascii")
     listing = git(repo, "ls-tree", "-rtz", "--full-tree", tree)
     paths = []
+    gitlinks = set()
     for record in listing.split(b"\0"):
         if not record:
             continue
         header, path = record.split(b"\t", 1)
-        kind = header.split()[1]
+        mode, kind, oid = header.split()
+        if links is not None and mode == b"120000":
+            links[path] = oid
+        if links is not None and kind == b"commit":
+            gitlinks.add(path + b"/")
+            paths.append(path + b"/")
         if kind == b"tree":
             paths.append(path + b"/")
         elif kind == b"blob":
@@ -60,14 +68,69 @@ def snapshot(repo, revision):
     for path in paths:
         parent = path.rstrip(b"/").rpartition(b"/")[0]
         ancestor = blocked.get(parent)
-        if ancestor and attrs[path] == b"unset":
+        if path not in gitlinks and ancestor and attrs[path] == b"unset":
             exceptions[path] = ancestor
         blocker = ancestor or (path if attrs[path] == b"set" else None)
         if path.endswith(b"/"):
             blocked[path[:-1]] = blocker
         else:
             files[path] = blocker
-    return tree, files, exceptions
+    return tree, files, exceptions, blocked
+
+
+def read_links(repo, links, files):
+    visible = {path: oid for path, oid in links.items() if not files[path]}
+    if not visible:
+        return {}
+    ids = sorted(set(visible.values()))
+    data = b"".join(oid + b"\n" for oid in ids)
+    stream = BytesIO(git(repo, "cat-file", "--batch", data=data))
+    targets = {}
+    for oid in ids:
+        actual, kind, size = stream.readline().split()
+        target = stream.read(int(size))
+        if (actual != oid or kind != b"blob" or len(target) != int(size)
+                or stream.read(1) != b"\n"):
+            raise ValueError("Invalid link blob response")
+        targets[oid] = target
+    return {path: targets[oid] for path, oid in visible.items()}
+
+
+def resolve(path, targets, files, directories):
+    """Follow POSIX components in order. A link can change the meaning of '..'."""
+    pending = deque(path.split(b"/"))
+    parent = []
+    hops = 0
+    while pending:
+        part = pending.popleft()
+        if part in (b"", b"."):
+            continue
+        if part == b"..":
+            if not parent:
+                return "link-external", None
+            parent.pop()
+            continue
+        name = b"/".join(parent + [part])
+        blocker = directories.get(name) or files.get(name)
+        if blocker:
+            return "link-excluded", blocker
+        if name in directories:
+            parent.append(part)
+        elif name in targets:
+            hops += 1
+            if hops > 40:
+                return "link-depth", None
+            target = targets[name]
+            if not target or b"\0" in target:
+                return "link-invalid", None
+            if target.startswith(b"/"):
+                return "link-external", None
+            pending.extendleft(reversed(target.split(b"/")))
+        elif name not in files:
+            return "link-missing", None
+        elif pending:
+            return "link-not-directory", None
+    return None, None
 
 
 def forbidden_paths(names):
@@ -87,12 +150,13 @@ def forbidden_paths(names):
     return exact, tuple(sorted(prefixes))
 
 
-def scan(repo, revision, required, *, compare=None, forbid=()):
+def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
     wanted = {name.encode("utf8", "surrogateescape") for name in required}
-    tree, files, exceptions = snapshot(repo, revision)
+    links = {} if check_links else None
+    tree, files, exceptions, directories = snapshot(repo, revision, links)
     findings = []
     result = dict(tree=tree, files=len(files), findings=findings)
     for path in sorted(wanted - files.keys()):
@@ -105,8 +169,14 @@ def scan(repo, revision, required, *, compare=None, forbid=()):
             findings.append(dict(path=display(path), rule="excluded", blocked_by=display(blocker)))
         if not blocker and (path in exact or path.startswith(prefixes)):
             findings.append(dict(path=display(path), rule="forbidden", blocked_by=None))
+    if check_links:
+        targets = read_links(repo, links, files)
+        for path in targets:
+            rule, blocker = resolve(path, targets, files, directories)
+            if rule:
+                findings.append(dict(path=display(path), rule=rule, blocked_by=display(blocker)))
     if compare is not None:
-        base_tree, previous, _ = snapshot(repo, compare)
+        base_tree, previous, _, _ = snapshot(repo, compare)
         result["base_tree"] = base_tree
         for path, blocker in files.items():
             if path not in previous or bool(previous[path]) == bool(blocker):
@@ -127,10 +197,13 @@ def main():
                         help="flag exported files at or below this literal path (repeatable)")
     parser.add_argument("--compare", metavar="BASE",
                         help="also flag changes in export status for paths tracked in both trees")
+    parser.add_argument("--check-links", action="store_true",
+                        help="resolve exported symlinks inside the target tree")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
-        result = scan(args.C, args.rev, args.require, compare=args.compare, forbid=args.forbid)
+        result = scan(args.C, args.rev, args.require, compare=args.compare,
+                      forbid=args.forbid, check_links=args.check_links)
     except (OSError, ValueError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2

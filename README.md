@@ -83,6 +83,29 @@ the guard flags `assets/private` even if its contents never changed.
   Wildcard characters (`* ? [ ]`), backslashes and dot components are rejected.
   Quote paths to prevent shell expansion.
 
+## Check symbolic links before shipping
+
+Run `python export_trace.py -C . --check-links --rev HEAD` to check
+links in the target export, including when your checkout stores links as
+ordinary files. For example, if `manual` points to `docs/a` and the rule
+`docs/ export-ignore` hides its target, `--require manual` alone passes.
+The additional check reports `link-excluded 'manual' blocked by 'docs/'`.
+Include the target or remove the link from the export.
+
+The check reads committed link blobs in a batch without following any
+links on disk. It skips excluded links. Other possible rules are
+`link-missing` (absent component), `link-not-directory` (file used as a
+directory), `link-external` (absolute or outside the archive root),
+`link-invalid` (empty or NUL-containing target) and `link-depth` (more
+than 40 link traversals including the starting link, possibly a loop).
+External references can be intentional.
+
+Resolution uses case-sensitive POSIX components and treats exported
+submodules as empty directories. It models a full Git tar export without
+a prefix. It cannot predict extraction order, platform restrictions,
+ZIP conversions, or extra files added by a build. Use trusted trees
+with ordinary link sizes. Memory use includes the exported link contents.
+
 ## CI and scope
 
 Exit 0 means no findings. Exit 1 means at least one finding. Exit 2
