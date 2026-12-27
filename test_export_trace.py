@@ -93,4 +93,3 @@ class ExportTests(unittest.TestCase):
         self.commit("")
         with self.assertRaisesRegex(ValueError, "repository root"):
             scan(self.root / "assets", "HEAD", [])
-
