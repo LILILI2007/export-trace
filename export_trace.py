@@ -43,7 +43,7 @@ def display(path):
     return path.decode("utf8", "surrogateescape") if path else None
 
 
-def snapshot(repo, revision, links=None):
+def snapshot(repo, revision, links=None, modes=None):
     """Map each tracked blob to its first blocker, or None when exported."""
     if not revision:
         raise ValueError("Expected a non-empty Git revision")
@@ -57,6 +57,8 @@ def snapshot(repo, revision, links=None):
             continue
         header, path = record.split(b"\t", 1)
         mode, kind, oid = header.split()
+        if modes is not None and kind == b"blob":
+            modes[display(path)] = mode
         if links is not None and mode == b"120000":
             links[path] = oid
         if links is not None and kind == b"commit":
@@ -164,7 +166,21 @@ def id_rule(revision, content):
     return None
 
 
-def inspect_zip(repo, revision, filename, prefix, files, ids):
+def zip_mode_rule(entry, expected):
+    # Git's own ZIP writer can omit Unix attributes for ordinary files.
+    if entry.create_system != 3 or not (entry.external_attr >> 16):
+        return None if expected == b"100644" else "zip-mode-unknown"
+    mode = entry.external_attr >> 16
+    if expected == b"120000":
+        return None if stat.S_ISLNK(mode) else "zip-type"
+    if stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+        return "zip-type"
+    if bool(mode & stat.S_IXUSR) != (expected == b"100755"):
+        return "zip-executable"
+    return None
+
+
+def inspect_zip(repo, revision, filename, prefix, files, ids, modes=None):
     if prefix and (not prefix.endswith("/") or "\\" in prefix or
                    any(p in ("", ".", "..") for p in prefix[:-1].split("/"))):
         raise ValueError("Expected a relative ZIP prefix ending in /")
@@ -197,6 +213,10 @@ def inspect_zip(repo, revision, filename, prefix, files, ids):
             seen.add(path)
             if path not in expected:
                 report(path, "zip-extra")
+            elif modes is not None:
+                rule = zip_mode_rule(entry, modes[path])
+                if rule:
+                    report(path, rule)
             if path in check:
                 if not commit:
                     report(path, "no-commit")
@@ -243,7 +263,7 @@ def check_commit_ids(repo, revision, paths, files):
 
 
 def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False,
-         require_commit_id=(), check_zip=None, zip_prefix=""):
+         require_commit_id=(), check_zip=None, zip_prefix="", check_zip_modes=False):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
@@ -251,13 +271,16 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
     wanted = {name.encode("utf8", "surrogateescape") for name in required} | ids
     if zip_prefix and check_zip is None:
         raise ValueError("--zip-prefix requires --check-zip")
+    if check_zip_modes and check_zip is None:
+        raise ValueError("--check-zip-modes requires --check-zip")
     if ids or check_zip is not None:
         if not revision:
             raise ValueError("Expected a non-empty Git revision")
         revision = git(repo, "rev-parse", "--verify", "--end-of-options",
                        revision + "^{}").strip().decode("ascii")
     links = {} if check_links else None
-    tree, files, exceptions, directories = snapshot(repo, revision, links)
+    modes = {} if check_zip_modes else None
+    tree, files, exceptions, directories = snapshot(repo, revision, links, modes)
     findings = []
     result = dict(tree=tree, files=len(files), findings=findings)
     for path in sorted(wanted - files.keys()):
@@ -271,7 +294,7 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
         if not blocker and (path in exact or path.startswith(prefixes)):
             findings.append(dict(path=display(path), rule="forbidden", blocked_by=None))
     if check_zip is not None:
-        findings.extend(inspect_zip(repo, revision, check_zip, zip_prefix, files, ids))
+        findings.extend(inspect_zip(repo, revision, check_zip, zip_prefix, files, ids, modes))
     elif ids:
         findings.extend(check_commit_ids(repo, revision, ids, files))
     if check_links:
@@ -297,6 +320,8 @@ def main():
     parser.add_argument("-C", default=".", metavar="ROOT")
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--check-zip", metavar="FILE", help="compare a local ZIP to expected exports")
+    parser.add_argument("--check-zip-modes", action="store_true",
+                        help="compare ZIP Unix executable and link metadata to Git")
     parser.add_argument("--zip-prefix", default="", help="exact wrapper directory including trailing /")
     parser.add_argument("--require", action="append", default=[], metavar="FILE",
                         help="require this exact tracked file in the export (repeatable)")
@@ -314,7 +339,8 @@ def main():
         result = scan(args.C, args.rev, args.require, compare=args.compare,
                       forbid=args.forbid, check_links=args.check_links,
                       require_commit_id=args.require_commit_id,
-                      check_zip=args.check_zip, zip_prefix=args.zip_prefix)
+                      check_zip=args.check_zip, zip_prefix=args.zip_prefix,
+                      check_zip_modes=args.check_zip_modes)
     except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2

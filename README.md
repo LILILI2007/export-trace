@@ -127,10 +127,33 @@ is allowed. Git-generated ZIPs often include this ID.
 Add `--require-commit-id FILE` to read a metadata file from this ZIP
 instead of generating a local tar. Use repository-relative names without
 the wrapper. Each requested ZIP metadata file is limited to 1 MiB.
-Other files are checked by name only. Existing policies, comparisons
+Other files are checked by name only by default. Existing policies, comparisons
 and symlink resolution still inspect the Git tree. Use trusted ZIPs
 with UTF-8 or ASCII names. This check does not authenticate downloads,
 validate every member's contents or assess extraction safety.
+
+### Compare stored executable bits and symbolic links
+
+```sh
+python export_trace.py --rev HEAD --check-zip source.zip --check-zip-modes --json
+```
+
+Add the usual `--zip-prefix` if needed. Run this before extraction to
+distinguish a packaging problem from an
+[extractor dropping permissions](https://github.com/dotnet/msbuild/issues/9949).
+
+* `zip-executable` means the Unix owner execute bit differs from Git,
+  in either direction.
+* `zip-type` means a symbolic link was stored as another type or a
+  regular file has a conflicting type. Unix permission bits without a
+  type are treated as a regular file.
+* `zip-mode-unknown` means Git expects an executable or symlink and
+  the ZIP lacks nonzero Unix mode metadata from a Unix creator. Git
+  itself may omit these fields for ordinary non-executable files.
+
+Rebuild from the intended revision with `git archive --format=zip -o source.zip HEAD`
+when that fits your release process. The check does not compare link
+targets, group permissions or the permissions after extraction.
 
 ## Verify version metadata in a source archive
 

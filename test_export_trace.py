@@ -43,6 +43,50 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return json.loads(proc.stdout)["findings"] if code != 2 else proc.stdout
 
+    def mode_archive(self):
+        self.commit("assets/private export-ignore\n")
+        self.git("update-index", "--chmod=+x", self.file)
+        self.links({"alias": self.file})
+        archive = self.root / "release.zip"
+        archive.write_bytes(self.git("archive", "--format=zip", "--prefix=src/", "HEAD"))
+        return archive
+
+    def test_git_zip_modes(self):
+        archive = self.mode_archive()
+        self.assertFalse(self.cli("--check-zip", str(archive), "--zip-prefix", "src/",
+                                  "--check-zip-modes", "--check-links", code=0))
+
+    def test_repacked_zip_modes(self):
+        archive = self.mode_archive()
+        repack = self.root / "repack.zip"
+        with zipfile.ZipFile(archive) as src, zipfile.ZipFile(repack, "w") as dst:
+            for entry in src.infolist():
+                if entry.is_dir():
+                    continue
+                info = zipfile.ZipInfo(entry.filename)
+                info.create_system = 3
+                info.external_attr = (0o100755 if entry.filename.endswith(".gitattributes")
+                                      else 0o100644) << 16
+                dst.writestr(info, src.read(entry))
+        args = ["--check-zip", str(repack), "--zip-prefix", "src/"]
+        self.assertFalse(self.cli(*args, code=0))
+        rows = self.cli(*args, "--check-zip-modes")
+        self.assertEqual({r["path"]: r["rule"] for r in rows}, {
+            self.file: "zip-executable", "alias": "zip-type", ".gitattributes": "zip-executable"})
+
+    def test_dos_zip_modes(self):
+        archive = self.mode_archive()
+        repack = self.root / "dos.zip"
+        with zipfile.ZipFile(archive) as src, zipfile.ZipFile(repack, "w") as dst:
+            for entry in src.infolist():
+                data = src.read(entry)
+                entry.create_system = 0
+                dst.writestr(entry, data)
+        rows = self.cli("--check-zip", str(repack), "--zip-prefix", "src/", "--check-zip-modes")
+        self.assertEqual({r["path"] for r in rows}, {self.file, "alias"})
+        self.assertEqual({r["rule"] for r in rows}, {"zip-mode-unknown"})
+        self.cli("--check-zip-modes", code=2)
+
     def test_git_zip_and_revision(self):
         (self.root / "version").write_bytes(b"$Format:%H$")
         self.commit("version export-subst\nassets/private export-ignore\n")
