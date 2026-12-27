@@ -34,7 +34,7 @@ class ExportTests(unittest.TestCase):
 
     def names(self):
         with tarfile.open(fileobj=io.BytesIO(self.git("archive", "HEAD"))) as archive:
-            return archive.getnames()
+            return [entry.name for entry in archive if not entry.isdir()]
 
     def cli(self, *args, code=1):
         proc = subprocess.run([sys.executable, str(Path(__file__).with_name("export_trace.py")),
@@ -93,3 +93,63 @@ class ExportTests(unittest.TestCase):
         self.commit("")
         with self.assertRaisesRegex(ValueError, "repository root"):
             scan(self.root / "assets", "HEAD", [])
+
+    def test_transitions_match_archives(self):
+        self.commit("assets/pub/ export-ignore\n")
+        before = set(self.names())
+        self.commit("assets/private export-ignore\n")
+        after = set(self.names())
+        changes = self.cli("--compare", "HEAD~1")
+        self.assertEqual({r["path"] for r in changes if r["rule"] == "newly-included"},
+                         after - before)
+        self.assertEqual({r["path"] for r in changes if r["rule"] == "newly-excluded"},
+                         before - after)
+        self.assertEqual({r["path"]: r["blocked_by"] for r in changes},
+                         {self.file: "assets/pub/", "assets/private": "assets/private"})
+        reverse = self.cli("--compare", "HEAD", "--rev", "HEAD~1")
+        self.assertEqual({r["rule"]: r["path"] for r in reverse},
+                         {"newly-excluded": self.file, "newly-included": "assets/private"})
+
+    def test_added_deleted_and_edited(self):
+        self.commit("")
+        (self.root / "assets/private").unlink()
+        (self.root / self.file).write_bytes(b"changed")
+        (self.root / "assets/new").write_bytes(b"new")
+        self.commit("")
+        self.assertEqual(self.cli("--compare", "HEAD~1", code=0), [])
+        self.assertEqual(self.cli("--compare", "HEAD~1", "--forbid", "assets/new"),
+                         [dict(path="assets/new", rule="forbidden", blocked_by=None)])
+
+    def test_changing_blocker_only(self):
+        self.commit("assets/ export-ignore\n")
+        self.commit("assets/* export-ignore\n")
+        self.assertEqual(self.cli("--compare", "HEAD~1", "--forbid", "assets/", code=0), [])
+
+    def test_forbid_boundaries(self):
+        (self.root / "assets/public").write_bytes(b"sibling")
+        self.commit("assets/private export-ignore\n")
+        self.assertEqual(self.cli("--forbid", "assets/pub", "--forbid", self.file,
+                                  "--forbid", "assets/private", "--forbid", "absent"),
+                         [dict(path=self.file, rule="forbidden", blocked_by=None)])
+        self.assertEqual(self.cli("--forbid", "assets/pub/"), self.cli("--forbid", "assets/pub"))
+
+    def test_invalid_options(self):
+        self.commit("")
+        for bad in ("", "a//", "../a", "a/./b", "C:/tmp", "/abs", "a\\b", "a/*", "a[0]"):
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                scan(self.root, "HEAD", [], forbid=[bad])
+        self.assertEqual(self.cli("--forbid", "assets/**", code=2), b"")
+        self.assertEqual(self.cli("--compare=--help", code=2), b"")
+        self.assertEqual(self.cli("--compare=", code=2), b"")
+
+    def test_bare_comparison_and_json(self):
+        self.commit("")
+        self.commit("assets/ export-ignore\nassets/pub/** -export-ignore\n")
+        bare = self.root / "compare.git"
+        self.git("clone", "-q", "--bare", ".", str(bare))
+        result = scan(bare, "HEAD", [self.file], compare="HEAD~1")
+        self.assertEqual(result["base_tree"], self.git("rev-parse", "HEAD~1^{tree}").strip().decode())
+        self.assertEqual(result["findings"], self.cli("--compare", "HEAD~1", "--require", self.file))
+        self.assertEqual([r["rule"] for r in result["findings"]].count("newly-excluded"), 2)
+        self.assertEqual([r["rule"] for r in result["findings"]].count("blocked-exception"), 1)
+        self.assertNotIn("base_tree", scan(self.root, "HEAD", []))

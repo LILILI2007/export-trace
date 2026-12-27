@@ -4,6 +4,8 @@ Find files that look included in Git attributes but disappear from a full
 `git archive`. A directory with `export-ignore` stops archive traversal.
 An explicit exception on a child can look correct in `git check-attr`
 while the child never reaches the release.
+Compare two revisions to catch files silently added to or dropped from
+the archive when only the attributes changed.
 
 ## Install and run
 
@@ -49,6 +51,38 @@ assets/pub/ -export-ignore
 Check the resulting file list with `git archive -o release.tar HEAD` and
 `tar -tf release.tar`. Review any newly included files before publishing.
 
+## Review an export rule change
+
+After committing the fix above, run these commands from the repository root
+with the script on hand. The first compares HEAD with its first parent.
+The second enforces the intended layout on future builds.
+
+```sh
+python export_trace.py --compare HEAD~1 --rev HEAD
+python export_trace.py --require assets/pub/a.txt --forbid assets/private --json
+```
+
+For the two-file example the comparison exits 1 and reports
+
+```text
+newly-included 'assets/pub/a.txt' previously blocked by 'assets/'
+```
+
+The second command exits 0. If a later commit removes all exclusions,
+the guard flags `assets/private` even if its contents never changed.
+
+* `--compare BASE` adds findings for paths tracked as blobs in both trees
+  that switched export status. Use a local commit, tree or tag. The
+  comparison ignores additions, deletions, renames to new paths, content
+  edits alone and switches between two different exclusion rules.
+  Existing blocked exceptions in the target are still reported.
+* Repeat `--forbid PATH` to reject any exported blob at or beneath a path.
+  A trailing slash checks descendants only. `assets/pub` does not match
+  `assets/public`. Missing paths pass. This also catches brand-new files.
+  Use literal, case-sensitive repository paths with forward slashes.
+  Wildcard characters (`* ? [ ]`), backslashes and dot components are rejected.
+  Quote paths to prevent shell expansion.
+
 ## CI and scope
 
 Exit 0 means no findings. Exit 1 means at least one finding. Exit 2
@@ -61,10 +95,16 @@ Directory paths end with a slash.
 * excluded reports a required file blocked by itself or a parent.
 * absent reports a required path that is not a tracked blob. Symlinks count
   as blobs. Submodule contents and directory requirements are unsupported.
+* forbidden reports an exported path matched by a prohibition.
+* newly-included identifies the former blocker in the base tree.
+  newly-excluded identifies the current blocker in the target tree.
+  With `--compare`, JSON also includes base_tree (the base tree object ID).
+  A single path can trigger both a policy finding and a comparison finding.
 
 The scanner queries committed tree entries and batches NUL-delimited
 attribute lookups for files and directories. Memory use scales with the
-path list. Local Git attribute overrides can affect results. Git warnings
+path lists of the selected trees. Local Git attribute overrides can affect
+both sides of a comparison. Git warnings
 go to stderr. Use ordinary boolean export-ignore rules. Literal values
 like `export-ignore=set` are ambiguous in Git's text output. Uncommitted
 rules, path-limited exports, custom packaging and hosting behavior can
