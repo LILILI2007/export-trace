@@ -4,9 +4,12 @@ from collections import deque
 from io import BytesIO
 import json
 import re
+import stat
 import subprocess
 import sys
 import tarfile
+import zipfile
+import zlib
 
 
 def git(repo, *args, data=b""):
@@ -152,6 +155,64 @@ def forbidden_paths(names):
     return exact, tuple(sorted(prefixes))
 
 
+def id_rule(revision, content):
+    if b"$Format:%H$" in content:
+        return "unexpanded-id"
+    pattern = rb"(?<![0-9a-fA-F])" + revision.encode("ascii") + rb"(?![0-9a-fA-F])"
+    if not re.search(pattern, content):
+        return "missing-id"
+    return None
+
+
+def inspect_zip(repo, revision, filename, prefix, files, ids):
+    if prefix and (not prefix.endswith("/") or "\\" in prefix or
+                   any(p in ("", ".", "..") for p in prefix[:-1].split("/"))):
+        raise ValueError("Expected a relative ZIP prefix ending in /")
+    commit = git(repo, "cat-file", "-t", revision).strip() == b"commit"
+    expected = {display(p) for p, blocker in files.items() if not blocker}
+    check = {display(p) for p in ids} & expected
+    rows = []
+    seen = set()
+
+    def report(path, rule):
+        rows.append(dict(path=path, rule=rule, blocked_by=None))
+
+    with zipfile.ZipFile(filename) as archive:
+        if (commit and re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", archive.comment)
+                and archive.comment != revision.encode("ascii")):
+            report(".", "zip-revision")
+        for entry in archive.infolist():
+            name = entry.orig_filename
+            if not name or "\0" in name:
+                raise ValueError("Invalid ZIP member name")
+            if name.endswith("/"):
+                continue
+            if not name.startswith(prefix):
+                report(name, "zip-outside")
+                continue
+            path = name[len(prefix):]
+            if path in seen:
+                report(path, "zip-duplicate")
+                continue
+            seen.add(path)
+            if path not in expected:
+                report(path, "zip-extra")
+            if path in check:
+                if not commit:
+                    report(path, "no-commit")
+                elif stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG):
+                    report(path, "nonregular")
+                elif entry.file_size > 2 ** 20:
+                    raise ValueError("ZIP metadata file exceeds 1 MiB")
+                else:
+                    rule = id_rule(revision, archive.read(entry))
+                    if rule:
+                        report(path, rule)
+    for path in sorted(expected - seen):
+        report(path, "zip-missing")
+    return rows
+
+
 def check_commit_ids(repo, revision, paths, files):
     """Inspect a literal-path archive without extracting files to disk."""
     paths = sorted(p for p in paths if p in files and not files[p])
@@ -159,7 +220,6 @@ def check_commit_ids(repo, revision, paths, files):
         return []
     if git(repo, "cat-file", "-t", revision).strip() != b"commit":
         return [dict(path=display(p), rule="no-commit", blocked_by=None) for p in paths]
-    pattern = re.compile(rb"(?<![0-9a-fA-F])" + revision.encode("ascii") + rb"(?![0-9a-fA-F])")
     data = git(repo, "--literal-pathspecs", "archive", "--format=tar", revision,
                "--", *map(display, paths))
     states = dict.fromkeys(paths, "archive-absent")
@@ -175,12 +235,7 @@ def check_commit_ids(repo, revision, paths, files):
                     continue
                 with archive.extractfile(entry) as stream:
                     content = stream.read()
-                if b"$Format:%H$" in content:
-                    states[path] = "unexpanded-id"
-                elif not pattern.search(content):
-                    states[path] = "missing-id"
-                else:
-                    states[path] = None
+                states[path] = id_rule(revision, content)
     except tarfile.TarError as exc:
         raise ValueError("Cannot inspect Git archive") from exc
     return [dict(path=display(p), rule=rule, blocked_by=None)
@@ -188,13 +243,15 @@ def check_commit_ids(repo, revision, paths, files):
 
 
 def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False,
-         require_commit_id=()):
+         require_commit_id=(), check_zip=None, zip_prefix=""):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
     ids = {name.encode("utf8", "surrogateescape") for name in require_commit_id}
     wanted = {name.encode("utf8", "surrogateescape") for name in required} | ids
-    if ids:
+    if zip_prefix and check_zip is None:
+        raise ValueError("--zip-prefix requires --check-zip")
+    if ids or check_zip is not None:
         if not revision:
             raise ValueError("Expected a non-empty Git revision")
         revision = git(repo, "rev-parse", "--verify", "--end-of-options",
@@ -213,7 +270,9 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
             findings.append(dict(path=display(path), rule="excluded", blocked_by=display(blocker)))
         if not blocker and (path in exact or path.startswith(prefixes)):
             findings.append(dict(path=display(path), rule="forbidden", blocked_by=None))
-    if ids:
+    if check_zip is not None:
+        findings.extend(inspect_zip(repo, revision, check_zip, zip_prefix, files, ids))
+    elif ids:
         findings.extend(check_commit_ids(repo, revision, ids, files))
     if check_links:
         targets = read_links(repo, links, files)
@@ -237,6 +296,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-C", default=".", metavar="ROOT")
     parser.add_argument("--rev", default="HEAD")
+    parser.add_argument("--check-zip", metavar="FILE", help="compare a local ZIP to expected exports")
+    parser.add_argument("--zip-prefix", default="", help="exact wrapper directory including trailing /")
     parser.add_argument("--require", action="append", default=[], metavar="FILE",
                         help="require this exact tracked file in the export (repeatable)")
     parser.add_argument("--require-commit-id", action="append", default=[], metavar="FILE",
@@ -252,8 +313,9 @@ def main():
     try:
         result = scan(args.C, args.rev, args.require, compare=args.compare,
                       forbid=args.forbid, check_links=args.check_links,
-                      require_commit_id=args.require_commit_id)
-    except (OSError, ValueError) as exc:
+                      require_commit_id=args.require_commit_id,
+                      check_zip=args.check_zip, zip_prefix=args.zip_prefix)
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
     if args.json:

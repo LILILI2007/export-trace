@@ -6,6 +6,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 from export_trace import scan
 
@@ -41,6 +42,54 @@ class ExportTests(unittest.TestCase):
             "-C", str(self.root), "--json", *args], capture_output=True)
         self.assertEqual(proc.returncode, code, proc.stderr)
         return json.loads(proc.stdout)["findings"] if code != 2 else proc.stdout
+
+    def test_git_zip_and_revision(self):
+        (self.root / "version").write_bytes(b"$Format:%H$")
+        self.commit("version export-subst\nassets/private export-ignore\n")
+        data = self.git("archive", "--format=zip", "--prefix=app/", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "same tree")
+        path = self.root / "app.zip"
+        path.write_bytes(data)
+        args = ["--check-zip", str(path), "--zip-prefix", "app/", "--require-commit-id", "version"]
+        self.assertEqual(self.cli(*args, "--rev", "HEAD~", code=0), [])
+        self.assertEqual([r["rule"] for r in self.cli(*args)], ["zip-revision", "missing-id"])
+
+    def test_zip_drift(self):
+        self.commit("assets/private export-ignore\n")
+        path = self.root / "app.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("app/.gitattributes", b"")
+            archive.writestr("app/assets/private", b"extra")
+            archive.writestr("outside", b"outside")
+            with self.assertWarns(UserWarning):
+                archive.writestr("app/assets/private", b"again")
+        rows = self.cli("--check-zip", str(path), "--zip-prefix", "app/")
+        self.assertEqual([r["rule"] for r in rows],
+                         ["zip-extra", "zip-outside", "zip-duplicate", "zip-missing"])
+        self.assertEqual(rows[-1]["path"], self.file)
+
+    def test_zip_reads_distributed_content(self):
+        self.commit("* export-subst\n")
+        path = self.root / "artifact.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in self.names():
+                archive.writestr(name, b"$Format:%H$")
+        args = ["--require-commit-id", self.file]
+        self.assertEqual(self.cli(*args)[0]["rule"], "missing-id")
+        self.assertEqual(self.cli(*args, "--check-zip", str(path))[0]["rule"], "unexpanded-id")
+
+    def test_zip_bad_input(self):
+        self.commit("")
+        self.cli("--check-zip", str(self.rules), code=2)
+        self.cli("--zip-prefix", "dir/", code=2)
+        self.cli("--check-zip", str(self.rules), "--zip-prefix", "../", code=2)
+
+    def test_zip_metadata_limit(self):
+        self.commit("")
+        path = self.root / "app.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(self.file, b"x" * (2 ** 20 + 1))
+        self.cli("--check-zip", str(path), "--require-commit-id", self.file, code=2)
 
     def test_commit_id_in_tag_archive(self):
         path = ".git_archival.txt"

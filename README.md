@@ -106,6 +106,32 @@ a prefix. It cannot predict extraction order, platform restrictions,
 ZIP conversions, or extra files added by a build. Use trusted trees
 with ordinary link sizes. Memory use includes the exported link contents.
 
+## Compare a downloaded ZIP to the expected file list
+
+Point `--rev` at the commit or tag used for the release. Supply the
+exact wrapper directory if the host adds one. Leave out `--zip-prefix`
+for a ZIP rooted directly at the source files.
+
+```sh
+python export_trace.py -C . --rev v1.3.0 --check-zip source.zip --zip-prefix project-1.3.0/ --json
+```
+
+The ZIP path is relative to the caller. Names are case-sensitive.
+`zip-missing`, `zip-extra` and `zip-duplicate` refer to files relative
+to the prefix. `zip-outside` reports a full member name outside it.
+Directory entries are ignored. When the ZIP comment is exactly a
+lowercase 40- or 64-digit hex ID and the revision identifies a commit,
+`zip-revision` on path `.` indicates disagreement. A missing comment
+is allowed. Git-generated ZIPs often include this ID.
+
+Add `--require-commit-id FILE` to read a metadata file from this ZIP
+instead of generating a local tar. Use repository-relative names without
+the wrapper. Each requested ZIP metadata file is limited to 1 MiB.
+Other files are checked by name only. Existing policies, comparisons
+and symlink resolution still inspect the Git tree. Use trusted ZIPs
+with UTF-8 or ASCII names. This check does not authenticate downloads,
+validate every member's contents or assess extraction safety.
+
 ## Verify version metadata in a source archive
 
 To include the full Git commit ID, put `node: $Format:%H$` in
@@ -117,7 +143,7 @@ python export_trace.py -C . --rev HEAD --require-commit-id .git_archival.txt --j
 ```
 
 Repeat `--require-commit-id FILE` for each small metadata file. This
-implies `--require`. The check peels tags and runs local Git archive
+implies `--require`. Without `--check-zip`, the check peels tags and runs local Git archive
 once for the selected literal paths. It reads regular tar members in
 memory without writing them to disk. Use trusted repositories because
 Git can run configured filters. Size memory for the selected archive
