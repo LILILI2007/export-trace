@@ -132,6 +132,33 @@ and symlink resolution still inspect the Git tree. Use trusted ZIPs
 with UTF-8 or ASCII names. This check does not authenticate downloads,
 validate every member's contents or assess extraction safety.
 
+### Compare ZIP payloads with raw Git blobs
+
+A ZIP can have the expected names, modes and commit comment yet contain
+different bytes. For example, Git can apply line endings during export.
+See [diaktoros #2873](https://github.com/coe0718/diaktoros/issues/2873).
+
+```sh
+python export_trace.py -C . --rev HEAD --check-zip source.zip --check-zip-modes --check-zip-bytes
+```
+
+Use this strict policy when you need exactly the stored source bytes.
+Each expected file present in the ZIP, including symlink target text,
+is streamed into the repository's Git blob hash format. Missing or
+duplicate members still trigger the usual membership findings.
+
+* `zip-crlf` means replacing CRLF pairs with LF reproduces the committed
+  bytes. Check text attributes and Git configuration. This rule describes
+  a byte transformation, including for binary files.
+* `zip-content` means another difference. Review generated files, filters,
+  LFS expansion and export-subst. Even intentional substitutions trigger
+  this policy, including a correctly expanded commit ID.
+
+Use trusted ZIPs. CPU time scales with decompressed size. Mismatched
+files with CRLF can be read twice. This comparison does not authenticate
+the commit or validate extraction behavior.
+
+
 ### Compare stored executable bits and symbolic links
 
 ```sh

@@ -51,6 +51,40 @@ class ExportTests(unittest.TestCase):
         archive.write_bytes(self.git("archive", "--format=zip", "--prefix=src/", "HEAD"))
         return archive
 
+    def test_blob_zip_links(self):
+        archive = self.mode_archive()
+        self.assertFalse(self.cli("--check-zip", str(archive), "--zip-prefix", "src/",
+                                  "--check-zip-modes", "--check-zip-bytes", code=0))
+
+    def test_blob_zip_boundary(self):
+        (self.root / self.file).write_bytes(b"x" * 65535 + b"\nend\n")
+        self.commit("*.txt text eol=crlf\n")
+        archive = self.root / "release.zip"
+        archive.write_bytes(self.git("archive", "--format=zip", "HEAD"))
+        self.assertFalse(self.cli("--check-zip", str(archive), code=0))
+        self.assertEqual(self.cli("--check-zip", str(archive), "--check-zip-bytes"),
+                         [dict(path=self.file, rule="zip-crlf", blocked_by=None)])
+
+    def test_blob_zip_binary(self):
+        (self.root / self.file).write_bytes(b"bin\0\r\n\r")
+        self.commit("*.txt -text\n")
+        archive = self.root / "release.zip"
+        archive.write_bytes(self.git("archive", "--format=zip", "HEAD"))
+        self.assertFalse(self.cli("--check-zip", str(archive), "--check-zip-bytes", code=0))
+
+    def test_blob_zip_subst(self):
+        (self.root / self.file).write_bytes(b"$Format:%H$")
+        self.commit("*.txt export-subst\n")
+        archive = self.root / "release.zip"
+        archive.write_bytes(self.git("archive", "--format=zip", "HEAD"))
+        rows = self.cli("--check-zip", str(archive), "--check-zip-bytes",
+                        "--require-commit-id", self.file)
+        self.assertEqual(rows, [dict(path=self.file, rule="zip-content", blocked_by=None)])
+
+    def test_blob_zip_requires_archive(self):
+        self.cli("--check-zip-bytes", code=2)
+
+
     def test_git_zip_modes(self):
         archive = self.mode_archive()
         self.assertFalse(self.cli("--check-zip", str(archive), "--zip-prefix", "src/",
