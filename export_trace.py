@@ -44,7 +44,7 @@ def display(path):
     return path.decode("utf8", "surrogateescape") if path else None
 
 
-def snapshot(repo, revision, links=None, modes=None, blobs=None):
+def snapshot(repo, revision, links=None, modes=None, blobs=None, modules=None):
     """Map each tracked blob to its first blocker, or None when exported."""
     if not revision:
         raise ValueError("Expected a non-empty Git revision")
@@ -64,7 +64,9 @@ def snapshot(repo, revision, links=None, modes=None, blobs=None):
             modes[display(path)] = mode
         if links is not None and mode == b"120000":
             links[path] = oid
-        if links is not None and kind == b"commit":
+        if modules is not None and kind == b"commit":
+            modules[path] = oid.decode("ascii")
+        if (links is not None or modules is not None) and kind == b"commit":
             gitlinks.add(path + b"/")
             paths.append(path + b"/")
         if kind == b"tree":
@@ -305,7 +307,7 @@ def check_commit_ids(repo, revision, paths, files):
 
 def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False,
          require_commit_id=(), check_zip=None, zip_prefix="", check_zip_modes=False,
-         check_zip_bytes=False):
+         check_zip_bytes=False, check_submodules=False):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
@@ -325,9 +327,15 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
     links = {} if check_links else None
     blobs = {} if check_zip_bytes else None
     modes = {} if check_zip_modes else None
-    tree, files, exceptions, directories = snapshot(repo, revision, links, modes, blobs)
+    modules = {} if check_submodules else None
+    tree, files, exceptions, directories = snapshot(repo, revision, links, modes, blobs, modules)
     findings = []
     result = dict(tree=tree, files=len(files), findings=findings)
+    if modules:
+        for path, commit in modules.items():
+            if not directories[path]:
+                findings.append(dict(path=display(path), rule="empty-submodule",
+                                     blocked_by=None, commit=commit))
     for path in sorted(wanted - files.keys()):
         findings.append(dict(path=display(path), rule="absent", blocked_by=None))
     for path, blocker in exceptions.items():
@@ -378,6 +386,8 @@ def main():
                         help="flag exported files at or below this literal path (repeatable)")
     parser.add_argument("--compare", metavar="BASE",
                         help="also flag changes in export status for paths tracked in both trees")
+    parser.add_argument("--check-submodules", action="store_true",
+                        help="flag submodules exported as empty directories by git archive")
     parser.add_argument("--check-links", action="store_true",
                         help="resolve exported symlinks inside the target tree")
     parser.add_argument("--json", action="store_true")
@@ -385,6 +395,7 @@ def main():
     try:
         result = scan(args.C, args.rev, args.require, compare=args.compare,
                       forbid=args.forbid, check_links=args.check_links,
+                      check_submodules=args.check_submodules,
                       require_commit_id=args.require_commit_id,
                       check_zip=args.check_zip, zip_prefix=args.zip_prefix,
                       check_zip_modes=args.check_zip_modes, check_zip_bytes=args.check_zip_bytes)
@@ -397,6 +408,8 @@ def main():
         for row in result["findings"]:
             label = " previously blocked by " if row["rule"] == "newly-included" else " blocked by "
             why = label + ascii(row["blocked_by"]) if row["blocked_by"] else ""
+            if "commit" in row:
+                why += " pinned at " + row["commit"]
             print(row["rule"], ascii(row["path"]) + why)
         print("Files:", result["files"], "Findings:", len(result["findings"]))
     return int(bool(result["findings"]))

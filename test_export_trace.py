@@ -245,6 +245,19 @@ class ExportTests(unittest.TestCase):
             dict(path="inside", rule="link-missing", blocked_by=None),
             dict(path="skip", rule="link-excluded", blocked_by="hidden/")])
 
+    def test_submodule_pins(self):
+        self.commit("skip/ export-ignore\nprivate/ export-ignore\n")
+        oid = self.git("rev-parse", "HEAD").decode().strip()
+        for name in ("third party/lib", "skip", "private/inner"):
+            self.git("update-index", "--add", "--cacheinfo", "160000", oid, name)
+        self.git("commit", "-qm", "pins")
+        self.cli(code=0)
+        self.cli("--rev", "HEAD~", "--check-submodules", code=0)
+        expected = [dict(path="third party/lib", rule="empty-submodule",
+                         blocked_by=None, commit=oid)]
+        for flags in ([], ["--check-links"]):
+            self.assertEqual(self.cli("--check-submodules", *flags), expected)
+
     def test_bad_links(self):
         self.commit("")
         self.links({"loop": "loop/x", "absolute": "/tmp", "out": "../a",

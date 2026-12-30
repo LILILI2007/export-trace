@@ -83,6 +83,28 @@ the guard flags `assets/private` even if its contents never changed.
   Wildcard characters (`* ? [ ]`), backslashes and dot components are rejected.
   Quote paths to prevent shell expansion.
 
+## Check for empty submodules
+
+A release may pass a file list check and still fail to build when
+`git archive` leaves a dependency directory empty. See
+[cuda-python #3445](https://github.com/NVIDIA/cuda-python/issues/3445).
+
+```sh
+python export_trace.py -C . --rev HEAD --check-submodules --json
+```
+
+Each visible gitlink produces an `empty-submodule` finding with the
+path and pinned `commit` (exit 1). The check skips directories excluded
+by export-ignore, including excluded parents. It reads the selected Git
+tree without fetching or opening submodules and works without a checkout
+of the dependency. It cannot see nested pins inside another repository.
+
+Use the pins to prepare a separate complete source package if needed,
+or document how to fetch the dependencies. Initializing submodules
+alone does not change a plain Git archive. This check predicts plain
+Git exports even with `--check-zip`. It does not verify the contents of
+a separately assembled source package.
+
 ## Check symbolic links before shipping
 
 Run `python export_trace.py -C . --check-links --rev HEAD` to check
