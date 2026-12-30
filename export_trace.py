@@ -219,7 +219,30 @@ def content_rule(archive, entry, oid):
     return "zip-content"
 
 
-def inspect_zip(repo, revision, filename, prefix, files, ids, modes=None, blobs=None):
+def lfs_rule(repo, archive, entry, mode, oid):
+    if mode not in (b"100644", b"100755") or int(git(repo, "cat-file", "-s", oid)) > 1024:
+        return "lfs-reference"
+    pointer = git(repo, "cat-file", "blob", oid)
+    match = re.fullmatch(rb"version https://git-lfs.github.com/spec/v1\n"
+                         rb"oid sha256:([0-9a-f]{64})\nsize (0|[1-9][0-9]*)\n", pointer)
+    if not match:
+        return "lfs-reference"
+    if stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG):
+        return "nonregular"
+    if entry.file_size == len(pointer) and archive.read(entry) == pointer:
+        return "zip-lfs-pointer"
+    if entry.file_size != int(match[2]):
+        return "zip-lfs-size"
+    digest = hashlib.sha256()
+    with archive.open(entry) as stream:
+        for chunk in iter(lambda: stream.read(131072), b""):
+            digest.update(chunk)
+    if digest.hexdigest().encode("ascii") != match[1]:
+        return "zip-lfs-content"
+    return None
+
+
+def inspect_zip(repo, revision, filename, prefix, files, ids, modes=None, blobs=None, lfs=None):
     if prefix and (not prefix.endswith("/") or "\\" in prefix or
                    any(p in ("", ".", "..") for p in prefix[:-1].split("/"))):
         raise ValueError("Expected a relative ZIP prefix ending in /")
@@ -256,7 +279,11 @@ def inspect_zip(repo, revision, filename, prefix, files, ids, modes=None, blobs=
                 rule = zip_mode_rule(entry, modes[path])
                 if rule:
                     report(path, rule)
-            if blobs is not None and path in expected:
+            if lfs and path in lfs and path in expected:
+                rule = lfs_rule(repo, archive, entry, *lfs[path])
+                if rule:
+                    report(path, rule)
+            elif blobs is not None and path in expected:
                 rule = content_rule(archive, entry, blobs[path])
                 if rule:
                     report(path, rule)
@@ -307,12 +334,15 @@ def check_commit_ids(repo, revision, paths, files):
 
 def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False,
          require_commit_id=(), check_zip=None, zip_prefix="", check_zip_modes=False,
-         check_zip_bytes=False, check_submodules=False):
+         check_zip_bytes=False, check_submodules=False, require_lfs=()):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
     ids = {name.encode("utf8", "surrogateescape") for name in require_commit_id}
     wanted = {name.encode("utf8", "surrogateescape") for name in required} | ids
+    if require_lfs and check_zip is None:
+        raise ValueError("--require-lfs requires --check-zip")
+    wanted.update(name.encode("utf8", "surrogateescape") for name in require_lfs)
     if zip_prefix and check_zip is None:
         raise ValueError("--zip-prefix requires --check-zip")
     if check_zip_bytes and check_zip is None:
@@ -325,8 +355,8 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
         revision = git(repo, "rev-parse", "--verify", "--end-of-options",
                        revision + "^{}").strip().decode("ascii")
     links = {} if check_links else None
-    blobs = {} if check_zip_bytes else None
-    modes = {} if check_zip_modes else None
+    blobs = {} if check_zip_bytes or require_lfs else None
+    modes = {} if check_zip_modes or require_lfs else None
     modules = {} if check_submodules else None
     tree, files, exceptions, directories = snapshot(repo, revision, links, modes, blobs, modules)
     findings = []
@@ -347,7 +377,10 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
         if not blocker and (path in exact or path.startswith(prefixes)):
             findings.append(dict(path=display(path), rule="forbidden", blocked_by=None))
     if check_zip is not None:
-        findings.extend(inspect_zip(repo, revision, check_zip, zip_prefix, files, ids, modes, blobs))
+        lfs = {name: (modes[name], blobs[name]) for name in require_lfs if name in blobs}
+        findings.extend(inspect_zip(repo, revision, check_zip, zip_prefix, files, ids,
+                                    modes if check_zip_modes else None,
+                                    blobs if check_zip_bytes else None, lfs))
     elif ids:
         findings.extend(check_commit_ids(repo, revision, ids, files))
     if check_links:
@@ -378,6 +411,8 @@ def main():
     parser.add_argument("--check-zip-modes", action="store_true",
                         help="compare ZIP Unix executable and link metadata to Git")
     parser.add_argument("--zip-prefix", default="", help="exact wrapper directory including trailing /")
+    parser.add_argument("--require-lfs", action="append", default=[], metavar="FILE",
+                        help="verify expanded ZIP bytes against a committed LFS pointer (repeatable)")
     parser.add_argument("--require", action="append", default=[], metavar="FILE",
                         help="require this exact tracked file in the export (repeatable)")
     parser.add_argument("--require-commit-id", action="append", default=[], metavar="FILE",
@@ -396,7 +431,7 @@ def main():
         result = scan(args.C, args.rev, args.require, compare=args.compare,
                       forbid=args.forbid, check_links=args.check_links,
                       check_submodules=args.check_submodules,
-                      require_commit_id=args.require_commit_id,
+                      require_commit_id=args.require_commit_id, require_lfs=args.require_lfs,
                       check_zip=args.check_zip, zip_prefix=args.zip_prefix,
                       check_zip_modes=args.check_zip_modes, check_zip_bytes=args.check_zip_bytes)
     except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:

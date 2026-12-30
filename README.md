@@ -181,6 +181,33 @@ files with CRLF can be read twice. This comparison does not authenticate
 the commit or validate extraction behavior.
 
 
+### Verify expanded Git LFS assets
+
+When a release should contain the actual asset, compare the downloaded
+ZIP to the pointer in a complete local Git repository. Use the exact
+repository path without the ZIP prefix. Repeat --require-lfs for each
+required file.
+
+~~~sh
+python export_trace.py -C . --rev v1 --check-zip release.zip --zip-prefix project-1/ --require-lfs assets/model.bin --check-zip-bytes
+~~~
+
+For selected paths this replaces raw blob comparison with a streamed
+SHA-256 and size check against the committed pointer. Other paths retain
+the usual checks. Without --check-zip-bytes only selected payloads are
+verified. No working copy, LFS client or object download is required.
+
+* lfs-reference means the commit lacks a supported pointer at a present
+  file. Only regular files with canonical three-line v1 SHA-256 pointers
+  (LF endings, no extensions, up to 1024 bytes) are supported.
+* zip-lfs-pointer means the ZIP contains the unchanged pointer.
+* zip-lfs-size and zip-lfs-content indicate wrong length or digest.
+* Absent, excluded, missing or nonregular assets also fail.
+
+Review the publisher's archive settings or build the package from a
+checkout populated with the intended assets. Trust the reference commit
+and use a trusted ZIP. Time scales with the size of the expanded assets.
+
 ### Compare stored executable bits and symbolic links
 
 ```sh

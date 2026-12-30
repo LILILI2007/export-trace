@@ -43,6 +43,42 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return json.loads(proc.stdout)["findings"] if code != 2 else proc.stdout
 
+    def test_expanded_lfs(self):
+        import hashlib
+        data = b"x" * 140000
+        pointer = (b"version https://git-lfs.github.com/spec/v1\noid sha256:" +
+                   hashlib.sha256(data).hexdigest().encode() + b"\nsize 140000\n")
+        (self.root / self.file).write_bytes(pointer)
+        self.commit("assets/private export-ignore\n")
+        path = self.root / "release.zip"
+        flags = ("--check-zip", path, "--zip-prefix", "src/", "--require-lfs", self.file)
+
+        def pack(content, rules=None):
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("src/" + self.file, content)
+                z.writestr("src/.gitattributes", rules or self.rules.read_bytes())
+
+        for payload, rule in [(pointer, "zip-lfs-pointer"), (data[:-1], "zip-lfs-size"),
+                              (b"z" + data[1:], "zip-lfs-content")]:
+            pack(payload)
+            self.assertEqual(self.cli(*flags)[0]["rule"], rule)
+        pack(data)
+        self.cli(*flags, "--check-zip-bytes", code=0)
+        pack(data, b"changed")
+        self.cli(*flags, code=0)
+        self.assertEqual(self.cli(*flags, "--check-zip-bytes")[0]["rule"], "zip-content")
+        self.assertEqual(self.cli(*flags, "--require-lfs", ".gitattributes")[0]["rule"],
+                         "lfs-reference")
+
+    def test_lfs_requirements(self):
+        self.commit("assets/private export-ignore\n")
+        self.cli("--require-lfs", self.file, code=2)
+        path = self.root / "release.zip"
+        path.write_bytes(self.git("archive", "--format=zip", "HEAD"))
+        rows = self.cli("--check-zip", path, "--require-lfs", "assets/private",
+                        "--require-lfs", "absent")
+        self.assertEqual({r["rule"] for r in rows}, {"excluded", "absent"})
+
     def mode_archive(self):
         self.commit("assets/private export-ignore\n")
         self.git("update-index", "--chmod=+x", self.file)
