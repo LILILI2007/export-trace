@@ -192,6 +192,23 @@ required file.
 python export_trace.py -C . --rev v1 --check-zip release.zip --zip-prefix project-1/ --require-lfs assets/model.bin --check-zip-bytes
 ~~~
 
+To cover new assets automatically, use the filter rules of the selected
+revision. For example, check all LFS assets and compare ordinary files
+with their committed bytes in the same pass.
+
+~~~sh
+python export_trace.py -C . --rev v1 --check-zip release.zip --zip-prefix project-1/ --require-lfs-all --check-zip-bytes --json
+~~~
+
+`--require-lfs-all` selects exported regular files with `filter=lfs`,
+including matches from nested .gitattributes. It skips symlinks, submodules
+and paths blocked by export-ignore. JSON field `lfs_matched` counts automatic
+matches before checking ZIP contents. Zero matches alone is a success.
+Combine with `--require-lfs FILE` to enforce specific assets even if their
+rules disappear. Local Git attribute overrides can affect selection. Run
+from the repository root in a clean environment. Large asset sets can take
+time because each matching Git blob is inspected separately.
+
 For selected paths this replaces raw blob comparison with a streamed
 SHA-256 and size check against the committed pointer. Other paths retain
 the usual checks. Without --check-zip-bytes only selected payloads are
@@ -199,7 +216,9 @@ verified. No working copy, LFS client or object download is required.
 
 * lfs-reference means the commit lacks a supported pointer at a present
   file. Only regular files with canonical three-line v1 SHA-256 pointers
-  (LF endings, no extensions, up to 1024 bytes) are supported.
+  (LF endings, no extensions, up to 1024 bytes) or empty blobs are supported.
+  Empty blobs require empty ZIP files, following the
+  [Git LFS specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md).
 * zip-lfs-pointer means the ZIP contains the unchanged pointer.
 * zip-lfs-size and zip-lfs-content indicate wrong length or digest.
 * Absent, excluded, missing or nonregular assets also fail.

@@ -43,6 +43,58 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return json.loads(proc.stdout)["findings"] if code != 2 else proc.stdout
 
+    def test_all_lfs(self):
+        import hashlib
+        data = b"expanded"
+        pointer = (b"version https://git-lfs.github.com/spec/v1\noid sha256:" +
+                   hashlib.sha256(data).hexdigest().encode() + b"\nsize 8\n")
+        (self.root / self.file).write_bytes(pointer)
+        (self.root / "assets/pub/empty.txt").write_bytes(b"")
+        # Stage the payloads before setting filters. The tests need no LFS installation.
+        self.git("add", "-f", "assets")
+        nested = "assets/pub/.gitattributes"
+        (self.root / nested).write_bytes(b"*.txt filter=lfs\n")
+        self.rules.write_bytes(b"assets/private filter=lfs export-ignore\n")
+        self.git("add", "-f", ".gitattributes", nested)
+        self.git("commit", "-qm", "attribute fixture")
+        path = self.root / "release.zip"
+        entries = {self.file: data, "assets/pub/empty.txt": b"",
+                   ".gitattributes": self.rules.read_bytes(), nested: (self.root / nested).read_bytes()}
+        (self.root / nested).write_bytes(b"*.txt -filter\n")
+
+        def run():
+            with zipfile.ZipFile(path, "w") as z:
+                for name, content in entries.items():
+                    z.writestr("src/" + name, content)
+            return scan(self.root, "HEAD", [], check_zip=path, zip_prefix="src/",
+                        require_lfs_all=True, check_zip_bytes=True)
+
+        self.assertEqual(run()["lfs_matched"], 2)
+        self.assertEqual(run()["findings"], [])
+        entries[self.file] = pointer
+        self.assertEqual(run()["findings"][0]["rule"], "zip-lfs-pointer")
+        del entries[self.file]
+        self.assertEqual(run()["findings"][0]["rule"], "zip-missing")
+        entries[self.file] = data
+        entries["assets/pub/empty.txt"] = b"x"
+        self.assertEqual(run()["findings"][0]["rule"], "zip-lfs-size")
+        entries["assets/pub/empty.txt"] = b""
+        entries[nested] = b"changed"
+        self.assertEqual(run()["findings"][0]["rule"], "zip-content")
+
+    def test_all_lfs_invalid_reference(self):
+        self.cli("--require-lfs-all", code=2)
+        self.git("add", "-f", "assets")
+        self.rules.write_bytes(b"*.txt filter=lfs\n")
+        self.git("add", "-f", ".gitattributes")
+        self.git("commit", "-qm", "invalid pointer")
+        path = self.root / "release.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            for name in (self.file, "assets/private", ".gitattributes"):
+                z.writestr(name, (self.root / name).read_bytes())
+        rows = self.cli("--check-zip", path, "--require-lfs-all")
+        self.assertEqual([r["rule"] for r in rows], ["lfs-reference"])
+
     def test_expanded_lfs(self):
         import hashlib
         data = b"x" * 140000

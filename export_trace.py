@@ -23,18 +23,18 @@ def git(repo, *args, data=b""):
     return proc.stdout
 
 
-def attributes(repo, tree, paths):
+def attributes(repo, tree, paths, key="export-ignore"):
     if not paths:
         return {}
     stream = b"\0".join(paths) + b"\0"
     fields = git(repo, "check-attr", "--source=" + tree, "-z", "--stdin",
-                 "export-ignore", data=stream).split(b"\0")
+                 key, data=stream).split(b"\0")
     if len(fields) != 3 * len(paths) + 1 or fields[-1]:
         raise ValueError("Incomplete attribute response")
     attrs = {}
     for i, path in enumerate(paths):
         name, attr, state = fields[3*i:3*i+3]
-        if name != path or attr != b"export-ignore":
+        if name != path or attr != key.encode("ascii"):
             raise ValueError("Unexpected attribute response")
         attrs[path] = state
     return attrs
@@ -223,6 +223,11 @@ def lfs_rule(repo, archive, entry, mode, oid):
     if mode not in (b"100644", b"100755") or int(git(repo, "cat-file", "-s", oid)) > 1024:
         return "lfs-reference"
     pointer = git(repo, "cat-file", "blob", oid)
+    if not pointer:
+        # Git LFS passes empty files through unchanged.
+        if stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG):
+            return "nonregular"
+        return "zip-lfs-size" if entry.file_size else None
     match = re.fullmatch(rb"version https://git-lfs.github.com/spec/v1\n"
                          rb"oid sha256:([0-9a-f]{64})\nsize (0|[1-9][0-9]*)\n", pointer)
     if not match:
@@ -334,14 +339,14 @@ def check_commit_ids(repo, revision, paths, files):
 
 def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False,
          require_commit_id=(), check_zip=None, zip_prefix="", check_zip_modes=False,
-         check_zip_bytes=False, check_submodules=False, require_lfs=()):
+         check_zip_bytes=False, check_submodules=False, require_lfs=(), require_lfs_all=False):
     if git(repo, "rev-parse", "--show-prefix").strip(b"\r\n"):
         raise ValueError("Use -C with the repository root")
     exact, prefixes = forbidden_paths(forbid)
     ids = {name.encode("utf8", "surrogateescape") for name in require_commit_id}
     wanted = {name.encode("utf8", "surrogateescape") for name in required} | ids
-    if require_lfs and check_zip is None:
-        raise ValueError("--require-lfs requires --check-zip")
+    if (require_lfs or require_lfs_all) and check_zip is None:
+        raise ValueError("LFS verification requires --check-zip")
     wanted.update(name.encode("utf8", "surrogateescape") for name in require_lfs)
     if zip_prefix and check_zip is None:
         raise ValueError("--zip-prefix requires --check-zip")
@@ -355,8 +360,8 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
         revision = git(repo, "rev-parse", "--verify", "--end-of-options",
                        revision + "^{}").strip().decode("ascii")
     links = {} if check_links else None
-    blobs = {} if check_zip_bytes or require_lfs else None
-    modes = {} if check_zip_modes or require_lfs else None
+    blobs = {} if check_zip_bytes or require_lfs or require_lfs_all else None
+    modes = {} if check_zip_modes or require_lfs or require_lfs_all else None
     modules = {} if check_submodules else None
     tree, files, exceptions, directories = snapshot(repo, revision, links, modes, blobs, modules)
     findings = []
@@ -377,7 +382,15 @@ def scan(repo, revision, required, *, compare=None, forbid=(), check_links=False
         if not blocker and (path in exact or path.startswith(prefixes)):
             findings.append(dict(path=display(path), rule="forbidden", blocked_by=None))
     if check_zip is not None:
-        lfs = {name: (modes[name], blobs[name]) for name in require_lfs if name in blobs}
+        selected = set(require_lfs)
+        if require_lfs_all:
+            paths = [p for p, blocker in files.items()
+                     if not blocker and modes[display(p)] in (b"100644", b"100755")]
+            filters = attributes(repo, tree, paths, "filter")
+            detected = {display(p) for p in paths if filters[p] == b"lfs"}
+            result["lfs_matched"] = len(detected)
+            selected.update(detected)
+        lfs = {name: (modes[name], blobs[name]) for name in selected if name in blobs}
         findings.extend(inspect_zip(repo, revision, check_zip, zip_prefix, files, ids,
                                     modes if check_zip_modes else None,
                                     blobs if check_zip_bytes else None, lfs))
@@ -411,6 +424,8 @@ def main():
     parser.add_argument("--check-zip-modes", action="store_true",
                         help="compare ZIP Unix executable and link metadata to Git")
     parser.add_argument("--zip-prefix", default="", help="exact wrapper directory including trailing /")
+    parser.add_argument("--require-lfs-all", action="store_true",
+                        help="verify every exported regular file with filter=lfs in the ZIP")
     parser.add_argument("--require-lfs", action="append", default=[], metavar="FILE",
                         help="verify expanded ZIP bytes against a committed LFS pointer (repeatable)")
     parser.add_argument("--require", action="append", default=[], metavar="FILE",
@@ -432,6 +447,7 @@ def main():
                       forbid=args.forbid, check_links=args.check_links,
                       check_submodules=args.check_submodules,
                       require_commit_id=args.require_commit_id, require_lfs=args.require_lfs,
+                      require_lfs_all=args.require_lfs_all,
                       check_zip=args.check_zip, zip_prefix=args.zip_prefix,
                       check_zip_modes=args.check_zip_modes, check_zip_bytes=args.check_zip_bytes)
     except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error) as exc:
@@ -446,6 +462,8 @@ def main():
             if "commit" in row:
                 why += " pinned at " + row["commit"]
             print(row["rule"], ascii(row["path"]) + why)
+        if args.require_lfs_all:
+            print("LFS matches:", result["lfs_matched"])
         print("Files:", result["files"], "Findings:", len(result["findings"]))
     return int(bool(result["findings"]))
 
